@@ -46,6 +46,7 @@ its own dedicated (also live) picker.
 """
 import json
 import os
+import re
 import shutil
 import time
 from typing import Optional
@@ -105,11 +106,107 @@ def _produces_exactly_one_vocal_stem(stems: list[str]) -> bool:
     return len(vocal_matches) == 1 and len(stems) > len(vocal_matches)
 
 
-def _default_add_opt1(algorithm: dict) -> str:
-    for f in algorithm.get("algorithm_fields") or []:
-        if f.get("name") == "add_opt1":
-            return str(f.get("default_key") or "")
-    return ""
+def _json_value(raw):
+    """options/value_json arrive as JSON-encoded strings inside the catalog
+    response — same quirk as output_stems (see _stem_list)."""
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return None
+    return raw
+
+
+# The catalog's server_key -> the label of the menu it becomes in the app.
+# Fields with any other server_key (e.g. "detailed": include intermediate
+# results) get no menu and are sent with mvsep.com's own default, because the
+# extra files they ask for would break the one-vocal-stem rule below.
+_FIELD_LABELS = {
+    "model_type": "Модель (версія)",
+    "overlap": "Overlap (перекриття)",
+    "extract_type": "Набір доріжок",
+    "agg": "Агресивність",
+}
+
+
+def _option_multipliers(field: dict) -> dict:
+    rules = field.get("price_rules") or []
+    return {str(r.get("option_key")): float(r.get("value") or 1) for r in rules if r.get("mode") == "multiplier"}
+
+
+def _describe_fields(algorithm: dict) -> "tuple[list[dict], dict]":
+    """Splits an algorithm's options into the menus to show and the fixed
+    values to send along unchanged."""
+    raw_fields = sorted(algorithm.get("algorithm_fields") or [], key=lambda f: str(f.get("name")))
+    names_by_id = {f.get("id"): f.get("name") for f in raw_fields}
+    menus: list[dict] = []
+    fixed: dict[str, str] = {}
+    for field in raw_fields:
+        name = field.get("name")
+        options = _json_value(field.get("options"))
+        if not name or not isinstance(options, dict) or not options:
+            continue
+        default = str(field.get("default_key") if field.get("default_key") is not None else "")
+        if default not in options:
+            default = next(iter(options))
+        label = _FIELD_LABELS.get(field.get("server_key"))
+        if label is None:
+            fixed[name] = default
+            continue
+        multipliers = _option_multipliers(field)
+        conditions = [
+            {
+                "field": names_by_id.get(c.get("depends_on_field_id")),
+                "values": [str(v) for v in (_json_value(c.get("value_json")) or [])],
+                "action": c.get("action"),
+            }
+            for c in field.get("conditions") or []
+        ]
+        menus.append({
+            "name": name,
+            "label": label,
+            "primary": field.get("server_key") == "model_type",
+            "default": default,
+            "options": [
+                {"value": str(value), "label": str(text).strip(), "multiplier": multipliers.get(str(value), 1)}
+                for value, text in options.items()
+            ],
+            "conditions": conditions,
+        })
+    menus.sort(key=lambda m: not m["primary"])
+    return menus, fixed
+
+
+def _field_visible(menu: dict, values: dict) -> bool:
+    for condition in menu["conditions"]:
+        matched = values.get(condition["field"]) in condition["values"]
+        if matched != (condition["action"] == "show"):
+            return False
+    return True
+
+
+def encode_options(values: dict) -> str:
+    return "&".join(f"{k}={v}" for k, v in sorted(values.items()))
+
+
+def decode_options(spec: str) -> dict:
+    """"add_opt1=171&add_opt2=8" -> request fields. A bare value ("171") is
+    still read as add_opt1. Only add_optN keys are let through, so a request
+    can never override api_token/sep_type."""
+    if not spec:
+        return {}
+    if "=" not in spec:
+        return {"add_opt1": spec}
+    pairs = (part.partition("=") for part in spec.split("&"))
+    return {k: v for k, _, v in pairs if re.fullmatch(r"add_opt[1-9]", k) and v}
+
+
+def _default_spec(menus: list[dict], fixed: dict) -> str:
+    values = dict(fixed)
+    for menu in menus:
+        if _field_visible(menu, values):
+            values[menu["name"]] = menu["default"]
+    return encode_options(values)
 
 
 # mvsep.com's catalog carries no explicit premium/registered-only flag on
@@ -128,27 +225,40 @@ _PREMIUM_GROUPS = {"Ensembles"}
 _LEGACY_RENDER_IDS_WITHOUT_STEM_METADATA = {0}
 
 
+# The order mvsep.com's own separation form lists its groups in.
+_GROUP_ORDER = ["Ensembles", "Multistem", "Vocals / Instrumental", "Effects", "Old Models"]
+
+
 def get_public_categories() -> list[dict]:
     """Live, auto-updating model picker — every active mvsep.com algorithm
     that can produce a genuine vocal + instrumental pair (see module
-    docstring), grouped by mvsep.com's own algorithm_group. No secrets in
+    docstring), grouped and ordered like mvsep.com's own form, each with its
+    own menus (model version, overlap, set of stems). "addOpt1" is the encoded
+    default choice for all of them, ready to be sent back as is. No secrets in
     here (just labels/ids/premium flags/price coefficients)."""
     models_by_group: dict[str, list[dict]] = {}
-    for a in _get_cached_algorithms():
+    for a in sorted(_get_cached_algorithms(), key=lambda x: x.get("order_id") or 0):
         if not a.get("is_active") or a.get("render_id") is None:
             continue
         stems = _stem_list(a)
         if not _produces_exactly_one_vocal_stem(stems) and a["render_id"] not in _LEGACY_RENDER_IDS_WITHOUT_STEM_METADATA:
             continue
         group_name = ((a.get("algorithm_group") or {}).get("name")) or "Інше"
+        menus, fixed = _describe_fields(a)
         models_by_group.setdefault(group_name, []).append({
             "label": a["name"],
             "sepType": str(a["render_id"]),
-            "addOpt1": _default_add_opt1(a),
+            "addOpt1": _default_spec(menus, fixed),
+            "fields": menus,
+            "fixed": fixed,
             "premium": group_name in _PREMIUM_GROUPS,
             "priceCoefficient": a.get("price_coefficient", 1),
         })
-    return [{"category": group, "models": models} for group, models in models_by_group.items()]
+    order = {name: i for i, name in enumerate(_GROUP_ORDER)}
+    return [
+        {"category": group, "models": models_by_group[group]}
+        for group in sorted(models_by_group, key=lambda g: order.get(g, len(order)))
+    ]
 
 
 MVSEP_METHOD = "MVSep"
@@ -225,10 +335,9 @@ def _create_and_wait(audio_path: str, sep_type: str, add_opt1: str, progress, de
     and run_male_female_split below — returns MVSep's raw `files` list
     ([{"type": ..., "url": ...}, ...]) so each caller can apply its own
     "which type means what" logic without duplicating the create/poll loop.
-    add_opt1 may be "" for the handful of algorithms that take no extra
-    option — omitted from the request entirely rather than sent as an empty
-    value, since MVSep's own default-picking for those is undocumented and
-    an empty string is more likely to be rejected outright than left off."""
+    add_opt1 is the encoded option choice (see decode_options) and may be ""
+    for the algorithms that take no options — they're then left out of the
+    request entirely rather than sent empty."""
     config = get_config()
     if not config.get("enabled"):
         raise MVSepError("MVSep вимкнено адміном програми")
@@ -238,8 +347,7 @@ def _create_and_wait(audio_path: str, sep_type: str, add_opt1: str, progress, de
 
     progress(5, "Завантажую аудіо на MVSep…")
     data = {"api_token": api_token, "sep_type": sep_type, "output_format": "1"}
-    if add_opt1:
-        data["add_opt1"] = add_opt1
+    data.update(decode_options(add_opt1))
     with open(audio_path, "rb") as f:
         resp = requests.post(
             f"{MVSEP_API_BASE}/separation/create",
@@ -311,7 +419,11 @@ def run_separation(audio_path: str, sep_type: str, add_opt1: str, output_dir: st
     instrumental_path = os.path.join(output_dir, "mvsep_instrumental.wav")
     extra_stems: dict[str, str] = {}
     aggregate_files = [f for f in instrumental_files if str(f.get("type", "")).strip().lower() in _INSTRUMENTAL_AGGREGATE_TYPES]
-    individual_files = [f for f in instrumental_files if f not in aggregate_files]
+    # "Include fullness stems" adds alternative renders of the same vocal and
+    # instrumental. They're kept as files but must never be summed into the
+    # instrumental (that would mix the voice back in).
+    variant_files = [f for f in instrumental_files if "fullness" in str(f.get("type", "")).lower()]
+    individual_files = [f for f in instrumental_files if f not in aggregate_files and f not in variant_files]
 
     # Every individual (non-aggregate) non-vocal stem is downloaded and KEPT
     # as its own file — the user wants every track MVSep hands back
@@ -327,6 +439,12 @@ def run_separation(audio_path: str, sep_type: str, add_opt1: str, output_dir: st
         extra_stems[stem_type] = part_path
         done += 1
         progress(70 + int(done / max(total_downloads, 1) * 20), "Завантажую результат…")
+
+    for f in variant_files:
+        stem_type = str(f.get("type")).strip().lower().replace(" ", "_")
+        variant_path = os.path.join(output_dir, f"mvsep_{stem_type}.wav")
+        _download(f["url"], variant_path)
+        extra_stems[stem_type] = variant_path
 
     if aggregate_files:
         # MVSep already computed the full instrumental for us (e.g. BS

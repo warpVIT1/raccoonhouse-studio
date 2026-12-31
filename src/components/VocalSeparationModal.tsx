@@ -21,9 +21,47 @@ export type SeparationModel = typeof SEPARATION_MODELS[number]
 // short static thing worth hand-mirroring (see MVSEP_MAX_BATCH below for
 // the one MVSep constant that IS still hardcoded here, since it's a
 // frontend-only UX cap, not a fact about MVSep itself).
-type MvsepModel = { label: string; sepType: string; addOpt1: string; premium: boolean; priceCoefficient: number }
+// One menu of an algorithm's own settings (model version, overlap, set of
+// stems). "conditions" hides a menu that only applies to some choices of
+// another one, e.g. fullness stems exist for one BS Roformer version only.
+type MvsepField = {
+  name: string
+  label: string
+  primary: boolean
+  default: string
+  options: Array<{ value: string; label: string; multiplier: number }>
+  conditions: Array<{ field: string; values: string[]; action: 'show' | 'hide' }>
+}
+// addOpt1 is the encoded default choice of every setting; fixed holds the
+// settings that get no menu and are sent along unchanged.
+type MvsepModel = {
+  label: string
+  sepType: string
+  addOpt1: string
+  premium: boolean
+  priceCoefficient: number
+  fields: MvsepField[]
+  fixed: Record<string, string>
+}
 type MvsepCategory = { category: string; models: MvsepModel[] }
-type MaleFemaleModel = { label: string; addOpt1: string; priceCoefficient: number }
+
+// Resolves the picked values against an algorithm's menus: which ones are
+// visible, the string the backend expects, and the price multiplier.
+function resolveMvsepChoice(model: MvsepModel, picked: Record<string, string>) {
+  const values: Record<string, string> = { ...model.fixed }
+  const visible: MvsepField[] = []
+  let multiplier = 1
+  for (const field of model.fields) {
+    const shown = field.conditions.every((c) => c.values.includes(values[c.field]) === (c.action === 'show'))
+    if (!shown) continue
+    const value = picked[field.name] ?? field.default
+    values[field.name] = value
+    visible.push(field)
+    multiplier *= field.options.find((o) => o.value === value)?.multiplier ?? 1
+  }
+  const spec = Object.keys(values).sort().map((k) => `${k}=${values[k]}`).join('&')
+  return { values, visible, spec, priceCoefficient: model.priceCoefficient * multiplier }
+}
 
 // MVSep's own formula (GET /api/app/algorithms docs): cost = floor(duration
 // in seconds * price_coefficient / 60), minimum 1. Shown as an "≈N хв"
@@ -114,17 +152,6 @@ interface VocalSeparationModalProps {
   powerShareError: string | null
   separationError: string | null
   disabled: boolean
-  // MVSep's "take the already-isolated vocal and split IT into male/female"
-  // (backend: run_mvsep_male_female_split) — deliberately excluded from
-  // MVSEP_CATEGORIES/the main model list above (see mvsep_service.py's own
-  // comment: it produces male_vocals/female_vocals only, no instrumental,
-  // so it can never satisfy the normal "run separation" vocal+instrumental
-  // contract). Still belongs under the MVSep method tab rather than as an
-  // unrelated top-toolbar button, since it's still an MVSep action.
-  vocalIsolated: boolean
-  maleFemaleEligible: boolean
-  maleFemaleSplitBusy: boolean
-  onMaleFemaleSplit: (addOpt1: string) => void
   // Episode.duration (seconds) — null when unknown (e.g. never probed via
   // ffprobe). Only used for the "≈N хв кредитів" estimate next to MVSep
   // choices; every other feature in this modal works fine without it.
@@ -134,7 +161,7 @@ interface VocalSeparationModalProps {
 export function VocalSeparationModal({
   onClose, onRun, onRequestPower, onRunBatch, onRunDistributed, separating, requestingPower,
   batchRendering, distributedRunning, powerShareEnabled, powerShareError, separationError, disabled,
-  vocalIsolated, maleFemaleEligible, maleFemaleSplitBusy, onMaleFemaleSplit, durationSeconds,
+  durationSeconds,
 }: VocalSeparationModalProps) {
   const backdrop = useBackdropClose(onClose)
   const { get, post, del } = useApi()
@@ -280,6 +307,8 @@ export function VocalSeparationModal({
   const isMvsep = model === 'MVSep'
   const [mvsepCategories, setMvsepCategories] = useState<MvsepCategory[] | null>(null)
   const [mvsepChoice, setMvsepChoice] = useState<MvsepModel | null>(null)
+  // Menu picks for the selected algorithm; anything not picked stays default.
+  const [mvsepPicked, setMvsepPicked] = useState<Record<string, string>>({})
   const [mvsepEligible, setMvsepEligible] = useState(false)
   // MVSep's own batch mode — separate from the local batchMode toggle
   // (hidden entirely while isMvsep, see the "!isMvsep &&" wrapper below)
@@ -289,8 +318,6 @@ export function VocalSeparationModal({
   const [mvsepBatchSelected, setMvsepBatchSelected] = useState<MvsepModel[]>([])
   const [mvsepBalance, setMvsepBalance] = useState<{ premium_minutes: number | null; premium_enabled: boolean } | null>(null)
   const [mvsepBalanceError, setMvsepBalanceError] = useState<string | null>(null)
-  const [maleFemaleModels, setMaleFemaleModels] = useState<MaleFemaleModel[] | null>(null)
-  const [maleFemaleChoice, setMaleFemaleChoice] = useState<MaleFemaleModel | null>(null)
 
   useEffect(() => {
     get<{ eligible: boolean }>('/teams/mvsep-eligible').then((r) => setMvsepEligible(r.eligible)).catch(() => {})
@@ -311,20 +338,10 @@ export function VocalSeparationModal({
       .catch((e) => setMvsepBalanceError(extractApiError(e, 'Не вдалося отримати баланс MVSep')))
   }, [isMvsep, mvsepEligible, mvsepBalance, mvsepBalanceError, get])
 
-  useEffect(() => {
-    if (!maleFemaleEligible || maleFemaleModels !== null) return
-    get<MaleFemaleModel[]>('/teams/mvsep-male-female-models').then((models) => {
-      setMaleFemaleModels(models)
-      // "2" = MelRoformer (2025.01) — the fixed default this always used
-      // before model choice existed (see mvsep_service.MALE_FEMALE_ADD_OPT1).
-      setMaleFemaleChoice(models.find((m) => m.addOpt1 === '2') ?? models[0] ?? null)
-    }).catch(() => {})
-  }, [maleFemaleEligible, maleFemaleModels, get])
-
   function toggleMvsepBatchModel(m: MvsepModel) {
     setMvsepBatchSelected((prev) => {
-      const exists = prev.some((p) => p.sepType === m.sepType && p.addOpt1 === m.addOpt1)
-      if (exists) return prev.filter((p) => !(p.sepType === m.sepType && p.addOpt1 === m.addOpt1))
+      const exists = prev.some((p) => p.sepType === m.sepType)
+      if (exists) return prev.filter((p) => p.sepType !== m.sepType)
       if (prev.length >= MVSEP_MAX_BATCH) return prev
       return [...prev, m]
     })
@@ -396,6 +413,8 @@ export function VocalSeparationModal({
     return { mdxc }
   }
 
+  const mvsep = mvsepChoice ? resolveMvsepChoice(mvsepChoice, mvsepPicked) : null
+
   const busy = separating || requestingPower || batchRendering || distributedRunning
 
   // A single "Запустити" button whose behavior follows whichever toggle is
@@ -407,7 +426,7 @@ export function VocalSeparationModal({
       return
     }
     const file = isMvsep
-      ? mvsepChoice ? `${mvsepChoice.sepType}:${mvsepChoice.addOpt1}` : undefined
+      ? mvsepChoice && mvsep ? `${mvsepChoice.sepType}:${mvsep.spec}` : undefined
       : ensemble || isApex || isPersonal ? undefined : modelFile
     if (batchMode) { onRunBatch(); return }
     if (distributedMode) { onRunDistributed(model, ensemble, file, buildParams()); return }
@@ -666,38 +685,54 @@ export function VocalSeparationModal({
               )}
 
               {mvsepCategories !== null && !mvsepBatch && (
-                <Field label="Модель MVSep" hint="Конкретний алгоритм на боці mvsep.com.">
-                  <select
-                    className="rh-input"
-                    value={mvsepChoice ? `${mvsepChoice.sepType}:${mvsepChoice.addOpt1}` : ''}
-                    onChange={(e) => {
-                      const [sepType, addOpt1] = e.target.value.split(':')
-                      const found = mvsepCategories.flatMap((c) => c.models).find((m) => m.sepType === sepType && m.addOpt1 === addOpt1)
-                      if (found) setMvsepChoice(found)
-                    }}
-                  >
-                    {mvsepCategories.map((cat) => (
-                      <optgroup key={cat.category} label={cat.category}>
-                        {cat.models.map((m) => (
-                          <option key={`${m.sepType}:${m.addOpt1}`} value={`${m.sepType}:${m.addOpt1}`}>
-                            {m.label}{m.premium ? ' 🔒 преміум' : ''}
+                <>
+                  <Field label="Модель MVSep" hint="Тип розділення на боці mvsep.com.">
+                    <select
+                      className="rh-input"
+                      value={mvsepChoice?.sepType ?? ''}
+                      onChange={(e) => {
+                        const found = mvsepCategories.flatMap((c) => c.models).find((m) => m.sepType === e.target.value)
+                        if (found) { setMvsepChoice(found); setMvsepPicked({}) }
+                      }}
+                    >
+                      {mvsepCategories.map((cat) => (
+                        <optgroup key={cat.category} label={cat.category}>
+                          {cat.models.map((m) => (
+                            <option key={m.sepType} value={m.sepType}>
+                              {m.label}{m.premium ? ' 🔒 преміум' : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </Field>
+                  {mvsep?.visible.map((field) => (
+                    <Field key={field.name} label={field.label} hint="Налаштування обраної моделі на mvsep.com.">
+                      <select
+                        className="rh-input"
+                        value={mvsep.values[field.name]}
+                        onChange={(e) => setMvsepPicked({ ...mvsepPicked, [field.name]: e.target.value })}
+                      >
+                        {field.options.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}{o.multiplier !== 1 ? ` (ціна ×${o.multiplier})` : ''}
                           </option>
                         ))}
-                      </optgroup>
-                    ))}
-                  </select>
+                      </select>
+                    </Field>
+                  ))}
                   {mvsepChoice?.premium && (
-                    <div className="text-[10.5px] text-amber-400/80 mt-1">
+                    <div className="text-[10.5px] text-amber-400/80">
                       🔒 Ця модель на mvsep.com позначена як преміум — може не спрацювати, якщо на токені студії немає преміум-хвилин.
                     </div>
                   )}
-                  {mvsepChoice && (() => {
-                    const est = estimateCredits(durationSeconds, mvsepChoice.priceCoefficient)
+                  {mvsep && (() => {
+                    const est = estimateCredits(durationSeconds, mvsep.priceCoefficient)
                     return est != null ? (
-                      <div className="text-[10.5px] text-cyan-300/70 mt-1">≈ {est} хв кредитів на цю серію</div>
+                      <div className="text-[10.5px] text-cyan-300/70">≈ {est} хв кредитів на цю серію</div>
                     ) : null
                   })()}
-                </Field>
+                </>
               )}
 
               {mvsepCategories !== null && mvsepBatch && (
@@ -708,16 +743,17 @@ export function VocalSeparationModal({
                       <> · ≈ {mvsepBatchSelected.reduce((sum, m) => sum + (estimateCredits(durationSeconds, m.priceCoefficient) ?? 0), 0)} хв кредитів разом</>
                     )}
                   </div>
+                  <div className="text-[10.5px] text-rh-muted">У пакеті кожна модель іде з типовими налаштуваннями mvsep.com.</div>
                   <div className="flex flex-col gap-2 max-h-[220px] overflow-y-auto pr-1">
                     {mvsepCategories.map((cat) => (
                       <div key={cat.category} className="flex flex-col gap-0.5">
                         <span className="text-[10px] uppercase tracking-wide text-cyan-400/60">{cat.category}</span>
                         {cat.models.map((m) => {
-                          const checked = mvsepBatchSelected.some((p) => p.sepType === m.sepType && p.addOpt1 === m.addOpt1)
+                          const checked = mvsepBatchSelected.some((p) => p.sepType === m.sepType)
                           const atLimit = !checked && mvsepBatchSelected.length >= MVSEP_MAX_BATCH
                           return (
                             <label
-                              key={`${m.sepType}:${m.addOpt1}`}
+                              key={m.sepType}
                               className={`flex items-center gap-2 text-[11px] px-1 py-0.5 rounded ${atLimit ? 'opacity-40' : 'hover:bg-white/5 cursor-pointer'}`}
                             >
                               <input
@@ -772,46 +808,6 @@ export function VocalSeparationModal({
                 label="Пакетний рендер — запустити всі 5 методів, кожен результат окремим файлом (без усереднення)"
               />
             </>
-          )}
-          {/* Ч/Ж split — takes the vocal already isolated for this episode
-              (by any method) and further splits IT into male/female via
-              MVSep, spending credits. Hidden entirely unless eligible, same
-              "hide AND block" posture as everything else MVSep. */}
-          {isMvsep && maleFemaleEligible && (
-            <div className="border border-rh-border rounded-lg p-2.5 flex flex-col gap-1.5">
-              <div className="text-[10.5px] text-rh-muted">
-                Розділити вже виділений вокал цієї серії на чоловічий/жіночий (MVSep, витрачає кредити)
-              </div>
-              {maleFemaleModels && (
-                <select
-                  className="rh-input text-[11px]"
-                  value={maleFemaleChoice?.addOpt1 ?? ''}
-                  onChange={(e) => setMaleFemaleChoice(maleFemaleModels.find((m) => m.addOpt1 === e.target.value) ?? null)}
-                >
-                  {maleFemaleModels.map((m) => (
-                    <option key={m.addOpt1} value={m.addOpt1}>{m.label}</option>
-                  ))}
-                </select>
-              )}
-              <div className="flex items-center gap-2.5">
-                {maleFemaleChoice && (() => {
-                  const est = estimateCredits(durationSeconds, maleFemaleChoice.priceCoefficient)
-                  return est != null ? (
-                    <div className="flex-1 text-[10.5px] text-rh-text-dim">≈ {est} хв кредитів</div>
-                  ) : <div className="flex-1" />
-                })()}
-                <button
-                  type="button"
-                  onClick={() => maleFemaleChoice && onMaleFemaleSplit(maleFemaleChoice.addOpt1)}
-                  disabled={!vocalIsolated || maleFemaleSplitBusy || !maleFemaleChoice}
-                  className="rh-btn-outline text-xs flex items-center gap-1.5 flex-shrink-0"
-                  title={vocalIsolated ? undefined : 'Спершу виділіть вокал для цієї серії'}
-                >
-                  {maleFemaleSplitBusy ? <Spinner size={12} /> : null}
-                  Ч/Ж
-                </button>
-              </div>
-            </div>
           )}
           {/* Мій ансамбль is per-profile and purely local (see backend's
               PersonalEnsembleModel) — a peer machine has no access to it, so

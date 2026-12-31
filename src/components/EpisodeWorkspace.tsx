@@ -127,17 +127,6 @@ export function EpisodeWorkspace({ episodeId, titleId }: EpisodeWorkspaceProps) 
     }
   }
 
-  // "Take a model, separate the vocal, then split THAT into male/female"
-  // (backend: run_mvsep_male_female_split) — MVSep-only, needs credits, so
-  // gated the same way VocalSeparationModal gates the rest of MVSep: hidden
-  // unless eligible AND re-checked server-side on the actual request.
-  const [mvsepEligibleForSplit, setMvsepEligibleForSplit] = useState(false)
-  const [mvsepSplitBusy, setMvsepSplitBusy] = useState(false)
-  const [mvsepSplitError, setMvsepSplitError] = useState<string | null>(null)
-  useEffect(() => {
-    get<{ eligible: boolean }>('/teams/mvsep-eligible').then((r) => setMvsepEligibleForSplit(r.eligible)).catch(() => {})
-  }, [get])
-
   // Final render/mux
   const [rendering, setRendering] = useState(false)
   const [requestingRender, setRequestingRender] = useState(false)
@@ -334,17 +323,6 @@ export function EpisodeWorkspace({ episodeId, titleId }: EpisodeWorkspaceProps) 
             jobId: job.id,
             items: Object.entries(models as Record<string, string>).map(([model, path]) => ({ model, path })),
           })
-        }
-        continue
-      }
-
-      // Same "no Episode column to update" situation as batch mode above —
-      // neither the male nor the female stem alone IS the episode's vocal,
-      // so this just opens the output folder rather than touching anything.
-      if (job.type === 'mvsep_male_female') {
-        const outputDir = job.result?.output_dir
-        if (typeof outputDir === 'string' && window.electronAPI?.openPath) {
-          window.electronAPI.openPath(outputDir).catch((err) => console.error('[mvsep-male-female] failed to open output folder:', err))
         }
         continue
       }
@@ -931,29 +909,6 @@ export function EpisodeWorkspace({ episodeId, titleId }: EpisodeWorkspaceProps) 
     }
   }
 
-  // "Take a model, separate the vocal, then split THAT into male/female"
-  async function handleMvsepMaleFemale(addOpt1: string) {
-    if (!backendReady || !vocalIsolated) return
-    setMvsepSplitError(null)
-    setMvsepSplitBusy(true)
-    try {
-      const result = await post<{ job_id: string }>(`/episodes/${episodeId}/mvsep-male-female`, { add_opt1: addOpt1 })
-      upsertJob({
-        id: result.job_id,
-        type: 'mvsep_male_female',
-        status: 'running',
-        percent: 0,
-        message: 'MVSep: розділення за статтю…',
-        episode_id: episodeId,
-      })
-    } catch (err) {
-      console.error('[mvsep-male-female] request failed:', err)
-      setMvsepSplitError(err instanceof Error ? err.message : 'Не вдалося запустити розділення за статтю')
-    } finally {
-      setMvsepSplitBusy(false)
-    }
-  }
-
   // Export Reaper CSV
   async function handleExportReaper() {
     if (!backendReady) return
@@ -1074,18 +1029,6 @@ export function EpisodeWorkspace({ episodeId, titleId }: EpisodeWorkspaceProps) 
               onClick={() => del(`/jobs/${episodeJob.id}`).catch(() => {})}
               title="Скасувати"
               className="w-4 h-4 rounded-full flex items-center justify-center text-amber-300/70 hover:text-white hover:bg-amber-400/20 leading-none"
-            >
-              ✕
-            </button>
-          </span>
-        )}
-
-        {mvsepSplitError && (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-red-900/30 text-red-300 max-w-[420px]">
-            <span className="truncate">{mvsepSplitError}</span>
-            <button
-              onClick={() => setMvsepSplitError(null)}
-              className="w-4 h-4 rounded-full flex items-center justify-center text-red-300/70 hover:text-white hover:bg-red-400/20 leading-none flex-shrink-0"
             >
               ✕
             </button>
@@ -1237,10 +1180,6 @@ export function EpisodeWorkspace({ episodeId, titleId }: EpisodeWorkspaceProps) 
           powerShareError={powerShareError}
           separationError={separationError}
           disabled={!episode?.original_file_path}
-          vocalIsolated={vocalIsolated}
-          maleFemaleEligible={mvsepEligibleForSplit}
-          maleFemaleSplitBusy={mvsepSplitBusy}
-          onMaleFemaleSplit={handleMvsepMaleFemale}
           durationSeconds={episode?.duration ?? null}
         />
       )}

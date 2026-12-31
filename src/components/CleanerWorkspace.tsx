@@ -138,7 +138,9 @@ export function CleanerWorkspace({ episodeId }: CleanerWorkspaceProps) {
         <input
           ref={fileInputRef}
           type="file"
-          accept="video/*"
+          // Extensions are listed explicitly: Windows often has no MIME type
+          // registered for .mkv, so "video/*" alone hid those files in the picker.
+          accept="video/*,.mkv,.mp4,.m4v,.mov,.avi,.webm,.m2ts,.ts"
           className="hidden"
           onChange={(e) => { if (e.target.files?.length) handleUploadCleaned(e.target.files); e.target.value = '' }}
         />
